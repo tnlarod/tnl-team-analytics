@@ -1,0 +1,11 @@
+.next/
+node_modules/
+.pnpm-store/
+.env*
+!.env.example
+*.log
+.pydeps/
+.reference-frames/
+.reference-video-thumb.png
+reference.mp4
+.riot-cache/
