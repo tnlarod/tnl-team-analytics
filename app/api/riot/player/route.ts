@@ -16,10 +16,10 @@ const regionalHosts: Record<string, string> = {
 type RiotMatch = {
   metadata: { matchId: string };
   info: {
-    gameCreation: number; gameDuration: number; gameMode: string; queueId: number;
+    gameCreation: number; gameDuration: number; gameMode: string; gameType: string; queueId: number;
     teams?: Array<{teamId:number;win:boolean;objectives:Record<string,{first:boolean;kills:number}>}>;
     participants: Array<{
-      puuid: string; championName: string; win: boolean; kills: number; deaths: number; assists: number;
+      puuid: string; summonerName?:string; riotIdGameName?:string; riotIdTagline?:string; championName: string; win: boolean; kills: number; deaths: number; assists: number;
       totalMinionsKilled: number; neutralMinionsKilled: number; visionScore: number;
       goldEarned: number; totalDamageDealtToChampions: number; teamId: number;
       teamPosition: string; individualPosition: string;
@@ -43,6 +43,9 @@ type RiotRuntime = {
   blockedUntil: number;
   diskLoaded: boolean;
   persistTimer?: ReturnType<typeof setTimeout>;
+  lastSuccessAt?: number;
+  lastErrorAt?: number;
+  lastErrorStatus?: number;
 };
 
 const globalRiot = globalThis as typeof globalThis & { __tnlRiotRuntime?: RiotRuntime };
@@ -84,7 +87,9 @@ function persistDiskCache() {
 }
 
 function cacheTtl(url: string) {
-  if (url.includes("/lol/match/v5/matches/") && !url.includes("/ids?")) return 1000 * 60 * 60 * 24 * 30;
+  // Completed Match-V5 payloads are immutable. Retain them for the practical
+  // lifetime of this local workspace instead of spending quota re-fetching them.
+  if (url.includes("/lol/match/v5/matches/") && !url.includes("/ids?")) return 1000 * 60 * 60 * 24 * 3650;
   if (url.includes("/ids?")) return 1000 * 60 * 5;
   if (url.includes("/league/v4/")) return 1000 * 60 * 10;
   if (url.includes("/summoner/v4/")) return 1000 * 60 * 30;
@@ -149,12 +154,16 @@ async function riotFetch(url: string, key: string, attempt = 0, bypassCache = fa
   }
 }
 
-function queueName(queueId: number) {
+function queueName(queueId: number, gameType?: string) {
+  if (gameType === "CUSTOM_GAME" || queueId === 0 || queueId === 3130) return "Custom Game";
   if (queueId === 420) return "Solo / Duo";
   if (queueId === 440) return "Ranked Flex";
   if (queueId === 710) return "Ranked Fives";
   if (queueId === 700) return "Clash";
-  if (queueId === 400 || queueId === 430) return "Normal Draft";
+  if (queueId === 400) return "Normal Draft";
+  if (queueId === 430) return "Normal Blind";
+  if (queueId === 480) return "Swiftplay";
+  if (queueId === 490) return "Quickplay";
   return `Queue ${queueId}`;
 }
 
@@ -176,8 +185,21 @@ function summarize(matches: RiotMatch[], puuid: string) {
     current.games++; current.wins += Number(player.win); current.kills += player.kills; current.deaths += player.deaths; current.assists += player.assists;
     championMap.set(player.championName, current);
     const team=match.info.teams?.find(t=>t.teamId===player.teamId);
+    const participantSummary=(participant:RiotMatch["info"]["participants"][number])=>({
+      summonerName:participant.summonerName||participant.riotIdGameName||"",
+      riotId:participant.riotIdGameName?`${participant.riotIdGameName}${participant.riotIdTagline?`#${participant.riotIdTagline}`:""}`:participant.summonerName||"",
+      champion:participant.championName,position:participant.teamPosition||participant.individualPosition,
+      kills:participant.kills,deaths:participant.deaths,assists:participant.assists,
+      cs:participant.totalMinionsKilled+participant.neutralMinionsKilled,
+      damage:participant.totalDamageDealtToChampions,gold:participant.goldEarned,vision:participant.visionScore,
+      damageTaken:participant.totalDamageTaken||0,
+      items:[participant.item0,participant.item1,participant.item2,participant.item3,participant.item4,participant.item5,participant.item6].filter(Boolean),
+      summonerSpells:[participant.summoner1Id||0,participant.summoner2Id||0].filter(Boolean),
+    });
+    const allyTeam=match.info.participants.filter(participant=>participant.teamId===player.teamId).map(participantSummary);
+    const enemyTeam=match.info.participants.filter(participant=>participant.teamId!==player.teamId).map(participantSummary);
     return [{
-      matchId: match.metadata.matchId, queue: queueName(match.info.queueId), queueId: match.info.queueId,
+      matchId: match.metadata.matchId, queue: queueName(match.info.queueId,match.info.gameType), queueId: match.info.queueId, gameType:match.info.gameType,
       champion: player.championName, win: player.win, kills: player.kills, deaths: player.deaths, assists: player.assists,
       cs: player.totalMinionsKilled + player.neutralMinionsKilled, vision: player.visionScore,
       duration: match.info.gameDuration, playedAt: match.info.gameCreation,
@@ -193,6 +215,8 @@ function summarize(matches: RiotMatch[], puuid: string) {
       items:[player.item0,player.item1,player.item2,player.item3,player.item4,player.item5,player.item6].filter(Boolean),
       perks:player.perks||null,
       objectives:team?.objectives||{},
+      allyTeam,
+      enemyTeam,
     }];
   });
   const games = recent.length;
@@ -223,7 +247,7 @@ export async function POST(request: NextRequest) {
   const key = process.env.RIOT_API_KEY;
   if (!key) return NextResponse.json({ error: "RIOT_API_KEY is not configured on the server.", code: "NO_API_KEY" }, { status: 503 });
   try {
-    const { riotId, region, force = false } = await request.json();
+    const { riotId, region, force = false, backfillEndTime, backfillComplete = false } = await request.json();
     if (!riotId || !region || !riotId.includes("#")) {
       return NextResponse.json({ error: "Enter a Riot ID in GameName#TAG format." }, { status: 400 });
     }
@@ -254,24 +278,30 @@ export async function POST(request: NextRequest) {
     }
 
     const matchListBase = `https://${regional}.api.riotgames.com/lol/match/v5/matches/by-puuid/${encodeURIComponent(account.puuid)}/ids`;
-    const [recentIds, rankedFivesIds]: [string[], string[]] = await Promise.all([
-      riotFetch(`${matchListBase}?start=0&count=10`, key, 0, force),
-      riotFetch(`${matchListBase}?queue=710&start=0&count=20`, key, 0, force),
-    ]);
-    // Ranked Fives can fall outside a player's ten most recent games. Keep a
-    // dedicated queue window, then de-duplicate it against the general history.
-    const ids = [...new Set([...recentIds, ...rankedFivesIds])];
+    const historyBatchSize = 10;
+    const recentIdsPromise:Promise<string[]> = riotFetch(`${matchListBase}?start=0&count=5`, key, 0, force);
+    const historyIdsPromise:Promise<string[]> = backfillComplete
+      ? Promise.resolve([])
+      : riotFetch(`${matchListBase}?start=0&count=${historyBatchSize}${backfillEndTime?`&endTime=${Math.floor(Number(backfillEndTime))}`:""}`, key, 0, force);
+    const [recentIds, historyIds] = await Promise.all([recentIdsPromise,historyIdsPromise]);
+    const ids = [...new Set([...recentIds, ...historyIds])];
     const matches: RiotMatch[] = [];
     for (const id of ids) {
       matches.push(await riotFetch(`https://${regional}.api.riotgames.com/lol/match/v5/matches/${encodeURIComponent(id)}`, key));
     }
     const summary = summarize(matches, account.puuid);
+    const oldestHistoricalMatch=matches.filter(match=>historyIds.includes(match.metadata.matchId)).sort((a,b)=>a.info.gameCreation-b.info.gameCreation)[0];
+    const historyComplete=Boolean(backfillComplete)||historyIds.length<historyBatchSize;
+    const nextBackfillEndTime=oldestHistoricalMatch?Math.max(0,Math.floor(oldestHistoricalMatch.info.gameCreation/1000)-1):(backfillEndTime?Number(backfillEndTime):undefined);
     const rankByQueue = Object.fromEntries(ranked.map(entry => [entry.queueType, {
       tier: entry.tier, rank: entry.rank, leaguePoints: entry.leaguePoints,
       wins: entry.wins, losses: entry.losses,
       winRate: entry.wins + entry.losses ? Math.round((entry.wins / (entry.wins + entry.losses)) * 1000) / 10 : 0,
     }]));
 
+    runtime.lastSuccessAt=Date.now();
+    runtime.lastErrorAt=undefined;
+    runtime.lastErrorStatus=undefined;
     return NextResponse.json({
       syncedAt: new Date().toISOString(),
       account: { puuid: account.puuid, gameName: account.gameName, tagLine: account.tagLine },
@@ -281,6 +311,7 @@ export async function POST(request: NextRequest) {
         flex: rankByQueue.RANKED_FLEX_SR || null,
       },
       summary,
+      backfill:{endTime:nextBackfillEndTime,complete:historyComplete,batchSize:historyBatchSize,imported:historyIds.length},
       cache: {
         requestsCached: runtime.cache.size,
         syncPolicy: "rate-limited-incremental",
@@ -288,6 +319,8 @@ export async function POST(request: NextRequest) {
     });
   } catch (error) {
     const status = (error as any)?.status || 500;
+    runtime.lastErrorAt=Date.now();
+    runtime.lastErrorStatus=status;
     const message = status === 401 || status === 403 ? "Riot API key is invalid or expired."
       : status === 404 ? "Riot account not found. Check the Riot ID, tag, and region."
       : status === 429 ? `Riot API rate limit reached. Sync paused${(error as any)?.retryAfter ? ` for ${(error as any).retryAfter} seconds` : ""}; try again after the cooldown.`

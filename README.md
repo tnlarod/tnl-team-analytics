@@ -1,75 +1,49 @@
-# Aegis Team Analytics
+# TNL Team Analytics
 
-An analyst-grade League of Legends team intelligence workspace built with Next.js, React, TypeScript, Recharts, and a custom responsive design system.
+![TNL Esports](public/brand/tnl-banner.png)
 
-## Included product areas
+A League of Legends dashboard for coaches and players reviewing games they played together. Select five starters to see how that lineup performs on blue and red side, which compositions win most often, and which opposing champions give the team trouble.
 
-- Team performance dashboard and objective trends
-- Champion and matchup analytics
-- Composition archetype library
-- Interactive live draft assistant
-- Player-pair synergy analysis
-- Automated team identity reporting
-- Opponent scouting center
-- Roster, staff, Riot ID, and match-sync management
+## Explore the app
+
+- **Overview** compares win rates by side and filters shared games by queue. Open a match to compare both teams' builds, KDA, gold, damage, and vision.
+- **Champion Analytics and Compositions** show which picks and combinations work for the selected lineup. Open a champion report to see individual contributions.
+- **Player Synergy and Team Identity** compare how pairs perform across playstyles. **Threat Analysis** highlights difficult enemy picks and combinations.
+- **Draft Assistant** lets you try a lineup against manually selected opponents. It works with a roster you enter yourself, without an API key.
+
+Built with Next.js, React, TypeScript, Recharts, and Lucide. The [original project brief](team-analytics.md) describes the broader product goals.
 
 ## Run locally
 
-```bash
-pnpm install
+Use Node.js 24 and pnpm 11. From the repository root, run:
+
+```sh
+pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Then open `http://localhost:3000`.
-
-## Production build
-
-```bash
-pnpm build
-pnpm start
-```
+Open [localhost:3000](http://localhost:3000). Start in **Team & Roster**, add five players, and mark them as starters. A fresh install starts with an empty roster. To run a production build locally, use `pnpm build` followed by `pnpm start`.
 
 ## Riot API setup
 
-1. Create a development key at [developer.riotgames.com](https://developer.riotgames.com/).
-2. Copy `.env.example` to `.env.local`.
-3. Replace the example value with your key:
+Live ranks, match history, and team analytics require a Riot Games API key.
 
-```env
-RIOT_API_KEY=RGAPI-your-real-key
-```
+1. Get a development key from the [Riot Developer Portal](https://developer.riotgames.com/).
+2. Copy `.env.example` to `.env.local` in the project root and set `RIOT_API_KEY` to your own key. Leave the Supabase settings blank for local use.
+3. Restart the server. Enter each player's full Riot ID (`GameName#TAG`) and region, then select **Sync Riot data** on Overview.
 
-4. Restart the app.
-5. Add a player using their full Riot ID (`GameName#TAG`) and correct platform.
-6. Open the player profile and select **Sync Riot stats**.
+The [server route](app/api/riot/player/route.ts) reads the key and calls Riot's Account, Summoner, League, and Match APIs. Keep credentials in server environment variables. Development keys expire after 24 hours. Renew the key and restart the server if Riot rejects it. A public deployment requires an approved production key.
 
-The key is only read by server routes and is never sent to the browser. Development keys expire and must be refreshed through Riot's developer portal. Player sync currently imports current Solo/Duo and Flex rank entries plus the latest 10 Match-V5 games across supported queues.
+## How matches are counted
 
-The complete champion roster is loaded from Data Dragon. A bundled official catalog is included as a fallback for offline or restricted local environments.
+The server resolves Riot IDs to account identifiers (PUUIDs). The dashboard intersects the five starters' match IDs, so each shared game counts once. A change to the starting five recalculates the results.
 
-## Rate-limit behavior
+With the app open, the importer checks recent games and works backward through older matches in batches. The shared count can stay flat while individual histories grow. The importer caches match details, queues requests, and honors Riot's rate-limit cooldowns.
 
-The app does not attempt to bypass Riot's limits. It reduces usage by:
+## Storage and deployment
 
-- serializing outbound Riot requests;
-- caching account lookups for six hours;
-- caching ranked entries for ten minutes;
-- caching match ID lists for five minutes;
-- caching immutable match details for 30 days;
-- persisting the response cache in `.riot-cache`;
-- deduplicating concurrent requests for the same Riot URL;
-- respecting `Retry-After` and automatically retrying 429 responses;
-- skipping roster members synced within the last five minutes.
+The [workspace route](app/api/workspace/route.ts) saves rosters, match summaries, and import progress under `.app-data/`. Riot responses are cached in `.riot-cache/`. Both directories and local credentials are excluded from Git.
 
-Public products should still apply for a Riot production key, whose standard limits are substantially higher than development or personal keys.
+Optional Supabase storage uses a single configured workspace. Apply the [SQL migration](supabase/migrations/202607070001_initial_schema.sql) and set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_WORKSPACE_ID` (a UUID) on the server. The current app is a single-team prototype. Shared hosting requires authentication and per-team authorization on the server routes. Opponent search is a planned feature.
 
-## Automatic synchronization
-
-When the app is open and a Riot key is configured, stale roster profiles are synchronized automatically:
-
-- shortly after startup;
-- every 15 minutes while the app remains open;
-- when the browser window regains focus;
-- when the tab becomes visible again.
-
-Only profiles older than 15 minutes are refreshed automatically. Manual synchronization remains available for an immediate forced refresh. The automatic worker uses the same serialized request queue, persistent match cache, and Riot `Retry-After` handling.
+League of Legends and related assets belong to Riot Games. TNL Team Analytics is an independent project.
